@@ -1,0 +1,70 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* 极细隐形滚动条 */
+.mano-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.mano-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.mano-scroll::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 136, 0.22);
+  border-radius: 9999px;
+}
+
+.mano-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 128, 136, 0.42);
+}
+
+/* 自动适配浅色/深色毛玻璃卡片 */
+.mano-glass {
+  background: rgba(252, 252, 254, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.65);
+  box-shadow:
+    0 12px 32px rgba(15, 23, 42, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.75);
+  backdrop-filter: blur(28px) saturate(160%);
+  -webkit-backdrop-filter: blur(28px) saturate(160%);
+}
+
+@media (prefers-color-scheme: dark) {
+  .mano-glass {
+    background: rgba(28, 28, 32, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow:
+      0 14px 36px rgba(0, 0, 0, 0.38),
+      inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+}
+
+.mano-dock-pill {
+  background: rgba(252, 252, 254, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.65);
+  backdrop-filter: blur(24px) saturate(150%);
+  -webkit-backdrop-filter: blur(24px) saturate(150%);
+}
+
+@media (prefers-color-scheme: dark) {
+  .mano-dock-pill {
+    background: rgba(34, 34, 40, 0.8);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+  }
+}
