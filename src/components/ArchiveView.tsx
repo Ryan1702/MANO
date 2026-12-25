@@ -13,6 +13,7 @@ import {
   createNewNote,
   deleteNote,
   getAllNotes,
+  hideArchiveWindow,
   isTauriRuntime,
   listenNotesUpdated,
   openNoteWindow,
@@ -57,6 +58,42 @@ export function ArchiveView({
     });
     return () => unlisten?.();
   }, [loadAll]);
+
+  const handleCloseArchive = useCallback(async () => {
+    if (!isTauriRuntime() && onCloseBrowserArchive) {
+      onCloseBrowserArchive();
+      return;
+    }
+    await hideArchiveWindow();
+  }, [onCloseBrowserArchive]);
+
+  // 点击其他空白处或按任意键，取消“确认删除”状态；非确认态按 Esc 关闭列表窗口
+  useEffect(() => {
+    const handleMouseDown = (e: MouseEvent) => {
+      if (!confirmDeleteId) return;
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest('[data-confirm-delete="true"]')) {
+        setConfirmDeleteId(null);
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (confirmDeleteId) {
+        setConfirmDeleteId(null);
+        return;
+      }
+      if (e.key === "Escape") {
+        handleCloseArchive();
+      }
+    };
+
+    window.addEventListener("mousedown", handleMouseDown, true);
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => {
+      window.removeEventListener("mousedown", handleMouseDown, true);
+      window.removeEventListener("keydown", handleKeyDown, true);
+    };
+  }, [confirmDeleteId, handleCloseArchive]);
 
   const filteredNotes = useMemo(() => {
     const kw = query.trim().toLowerCase();
@@ -128,16 +165,14 @@ export function ArchiveView({
               <Plus className="w-3.5 h-3.5" />
               新建
             </button>
-            {onCloseBrowserArchive && (
-              <button
-                type="button"
-                onClick={onCloseBrowserArchive}
-                title="返回便签"
-                className="p-1.5 rounded-lg text-zinc-500 hover:bg-black/5 dark:hover:bg-white/10"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={handleCloseArchive}
+              title="关闭列表窗口（Esc）"
+              className="p-1.5 rounded-lg text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         </div>
 
@@ -275,6 +310,7 @@ export function ArchiveView({
                       ) : (
                         <button
                           type="button"
+                          data-confirm-delete="true"
                           onClick={() => handleDelete(n.id)}
                           className="px-2 py-0.5 rounded-md bg-red-500 text-white font-medium"
                         >

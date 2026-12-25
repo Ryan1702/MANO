@@ -90,6 +90,37 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
     };
   }, [noteId, loadNote]);
 
+  // 点击其他空白处或按任意键，自动取消“确认删除”状态并收起外部点击的菜单
+  useEffect(() => {
+    if (!confirmDelete && !menuOpen) return;
+
+    const handleMouseDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (confirmDelete && !target?.closest('[data-confirm-delete="true"]')) {
+        setConfirmDelete(false);
+      }
+      if (menuOpen && !target?.closest('[data-note-menu="true"]')) {
+        setMenuOpen(false);
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (confirmDelete) {
+        setConfirmDelete(false);
+      }
+      if (e.key === "Escape" && menuOpen) {
+        setMenuOpen(false);
+      }
+    };
+
+    window.addEventListener("mousedown", handleMouseDown, true);
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => {
+      window.removeEventListener("mousedown", handleMouseDown, true);
+      window.removeEventListener("keydown", handleKeyDown, true);
+    };
+  }, [confirmDelete, menuOpen]);
+
   // 自动调整 textarea 高度
   const resizeTextarea = (el: HTMLTextAreaElement | null) => {
     if (!el) return;
@@ -371,7 +402,7 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
                 : "opacity-0 pointer-events-none"
             }`}
           >
-            <div className="relative">
+            <div className="relative" data-note-menu="true">
               <button
                 type="button"
                 onClick={() => {
@@ -415,6 +446,7 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
                   ) : (
                     <button
                       type="button"
+                      data-confirm-delete="true"
                       onClick={handleDelete}
                       className="w-full px-3 py-1.5 text-left bg-red-500/15 hover:bg-red-500/25 flex items-center gap-2 text-red-600 dark:text-red-400 font-medium"
                     >

@@ -268,7 +268,7 @@ fn spawn_or_focus_archive_window(app: &AppHandle) -> Result<(), String> {
     .title("MANO 便签列表")
     .decorations(false)
     .transparent(true)
-    .always_on_top(true)
+    .always_on_top(false)
     .skip_taskbar(true)
     .resizable(true)
     .inner_size(380.0, 520.0)
@@ -523,6 +523,14 @@ fn open_archive_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn hide_archive_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("archive") {
+        let _ = win.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn set_dock_peek(
     app: AppHandle,
     state: State<AppState>,
@@ -730,6 +738,7 @@ pub fn run() {
             restore_note,
             delete_note,
             open_archive_window,
+            hide_archive_window,
             set_dock_peek,
             undock_note,
         ])

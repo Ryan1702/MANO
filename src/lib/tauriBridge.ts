@@ -195,6 +195,14 @@ export async function openArchiveWindow(): Promise<void> {
   window.dispatchEvent(new CustomEvent("mano-browser-toggle-archive"));
 }
 
+export async function hideArchiveWindow(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("hide_archive_window");
+    return;
+  }
+  window.dispatchEvent(new CustomEvent("mano-browser-toggle-archive"));
+}
+
 export async function setDockPeek(
   noteId: string,
   expanded: boolean
