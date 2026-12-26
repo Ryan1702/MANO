@@ -171,6 +171,47 @@ fn apply_glass_effect(window: &WebviewWindow) {
     }
 }
 
+/// 控制 macOS 调度中心（三指上划 Mission Control）是否展示该窗口：
+/// - 桌面展示中的便签（包括置顶便签）：设为 Managed | ParticipatesInCycle，确保三指上划可见
+/// - 已缩进屏幕边缘的贴边便签：设为 Transient | IgnoresCycle，避免缩边条在调度中心干扰
+#[cfg(target_os = "macos")]
+fn apply_macos_mission_control_behavior(window: &WebviewWindow, show_in_mission_control: bool) {
+    let win_clone = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
+        if let Ok(ns_ptr) = win_clone.ns_window() {
+            if !ns_ptr.is_null() {
+                unsafe {
+                    let ns_window = &*(ns_ptr as *const NSWindow);
+                    let mut behavior = ns_window.collectionBehavior();
+                    behavior.remove(
+                        NSWindowCollectionBehavior::Managed
+                            | NSWindowCollectionBehavior::Transient
+                            | NSWindowCollectionBehavior::Stationary
+                            | NSWindowCollectionBehavior::ParticipatesInCycle
+                            | NSWindowCollectionBehavior::IgnoresCycle,
+                    );
+                    if show_in_mission_control {
+                        behavior.insert(
+                            NSWindowCollectionBehavior::Managed
+                                | NSWindowCollectionBehavior::ParticipatesInCycle,
+                        );
+                    } else {
+                        behavior.insert(
+                            NSWindowCollectionBehavior::Transient
+                                | NSWindowCollectionBehavior::IgnoresCycle,
+                        );
+                    }
+                    ns_window.setCollectionBehavior(behavior);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_macos_mission_control_behavior(_window: &WebviewWindow, _show_in_mission_control: bool) {}
+
 fn get_monitor_logical_bounds(app: &AppHandle, win: Option<&WebviewWindow>) -> Option<MonitorBounds> {
     let monitor = win
         .and_then(|w| w.current_monitor().ok().flatten())
@@ -312,8 +353,9 @@ fn apply_dock_position(app: &AppHandle, note: &Note, expanded: bool, hold_ms: Op
             state.dock_hold_until.lock().unwrap().remove(&note.id);
         }
 
-        // 贴边态始终与置顶保持一致
+        // 贴边态始终与置顶保持一致；展开时在调度中心可见，缩边时保持低调不干扰
         let _ = win.set_always_on_top(note.pinned);
+        apply_macos_mission_control_behavior(&win, expanded);
         let _ = win.set_size(LogicalSize::new(full_w, full_h));
         let _ = win.set_position(LogicalPosition::new(target_x, safe_y));
 
@@ -354,6 +396,7 @@ fn perform_undock_in_place(app: &AppHandle, note_id: &str) {
     if let (Some(w), Some(n)) = (win, updated) {
         mark_programmatic_move(&state, note_id);
         let _ = w.set_always_on_top(n.pinned);
+        apply_macos_mission_control_behavior(&w, true);
         let _ = w.set_size(LogicalSize::new(
             n.width.max(MIN_WIDTH),
             n.height.max(MIN_HEIGHT),
@@ -486,6 +529,7 @@ fn spawn_or_focus_note_window(app: &AppHandle, note: &Note) -> Result<(), String
 
     if let Some(existing) = app.get_webview_window(&label) {
         let _ = existing.set_always_on_top(note.pinned);
+        apply_macos_mission_control_behavior(&existing, true);
         if note.docked_edge.is_some() {
             let _ = existing.show();
             let _ = existing.set_focus();
@@ -549,6 +593,7 @@ fn spawn_or_focus_note_window(app: &AppHandle, note: &Note) -> Result<(), String
         .map_err(|e| e.to_string())?;
 
     apply_glass_effect(&win);
+    apply_macos_mission_control_behavior(&win, true);
 
     if note.docked_edge.is_some() {
         apply_dock_position(app, note, true, Some(1500));
@@ -655,6 +700,7 @@ fn spawn_or_focus_note_window(app: &AppHandle, note: &Note) -> Result<(), String
 
             if auto_pinned {
                 let _ = win_clone.set_always_on_top(true);
+                apply_macos_mission_control_behavior(&win_clone, true);
                 let _ = app_handle.emit("notes-updated", ());
             }
 
@@ -731,6 +777,7 @@ fn spawn_or_focus_archive_window(app: &AppHandle) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
 
     apply_glass_effect(&win);
+    apply_macos_mission_control_behavior(&win, true);
 
     let win_clone = win.clone();
     win.on_window_event(move |event| {
@@ -937,6 +984,7 @@ fn set_note_pinned(
         perform_undock_in_place(&app, &note_id);
     } else if let Some(win) = app.get_webview_window(&note_window_label(&note_id)) {
         let _ = win.set_always_on_top(pinned);
+        apply_macos_mission_control_behavior(&win, true);
     }
 
     let _ = app.emit("notes-updated", ());
