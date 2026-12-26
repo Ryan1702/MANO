@@ -95,11 +95,14 @@ export async function saveNoteContent(
   return fallback;
 }
 
-export async function createNewNote(): Promise<Note> {
+export async function createNewNote(sourceNoteId?: string): Promise<Note> {
   if (isTauriRuntime()) {
-    return invoke<Note>("create_new_note");
+    return invoke<Note>("create_new_note", {
+      sourceNoteId: sourceNoteId ?? null,
+    });
   }
   const notes = loadBrowserNotes();
+  const source = sourceNoteId ? notes.find((n) => n.id === sourceNoteId) : undefined;
   const now = Date.now();
   const created: Note = {
     id: `note-${now.toString(36)}`,
@@ -108,8 +111,8 @@ export async function createNewNote(): Promise<Note> {
     status: "active",
     x: 140 + (notes.length % 5) * 28,
     y: 140 + (notes.length % 5) * 28,
-    width: 310,
-    height: 360,
+    width: source?.width ?? 310,
+    height: source?.height ?? 360,
     dockedEdge: null,
     createdAt: now,
     updatedAt: now,

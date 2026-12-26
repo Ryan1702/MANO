@@ -14,9 +14,14 @@ use uuid::Uuid;
 
 const DEFAULT_WIDTH: f64 = 310.0;
 const DEFAULT_HEIGHT: f64 = 360.0;
+const MIN_WIDTH: f64 = 240.0;
+const MIN_HEIGHT: f64 = 180.0;
 const EDGE_SNAP_THRESHOLD: f64 = 14.0;
+const UNDOCK_INWARD_MARGIN: f64 = 32.0;
+const TOP_SAFE_MARGIN: f64 = 28.0;
+const BOTTOM_SAFE_MARGIN: f64 = 12.0;
 const COLLAPSED_VISIBLE_PX: f64 = 14.0;
-const PROGRAMMATIC_MOVE_GUARD_MS: u64 = 400;
+const PROGRAMMATIC_MOVE_GUARD_MS: u64 = 450;
 const DOCK_POLL_INTERVAL_MS: u64 = 80;
 const COLLAPSE_OUTSIDE_TICKS: u8 = 4;
 
@@ -55,11 +60,21 @@ struct DockStatePayload {
     collapsed: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MonitorBounds {
+    left: f64,
+    right: f64,
+    top: f64,
+    bottom: f64,
+    scale: f64,
+}
+
 pub struct AppState {
     pub notes: Mutex<Vec<Note>>,
     pub storage_path: PathBuf,
     pub programmatic_move_until: Mutex<HashMap<String, Instant>>,
     pub dock_collapsed: Mutex<HashMap<String, bool>>,
+    pub dock_hold_until: Mutex<HashMap<String, Instant>>,
     pub editing_notes: Mutex<HashSet<String>>,
     pub outside_ticks: Mutex<HashMap<String, u8>>,
 }
@@ -75,9 +90,8 @@ fn note_window_label(note_id: &str) -> String {
     format!("note-{}", note_id)
 }
 
-fn create_default_note(offset_index: usize) -> Note {
+fn create_note_with_geometry(x: f64, y: f64, width: f64, height: f64) -> Note {
     let now = now_ms();
-    let step = (offset_index % 6) as f64 * 28.0;
     Note {
         id: Uuid::new_v4().to_string(),
         blocks: vec![
@@ -96,14 +110,19 @@ fn create_default_note(offset_index: usize) -> Note {
         ],
         pinned: true,
         status: "active".to_string(),
-        x: 120.0 + step,
-        y: 120.0 + step,
-        width: DEFAULT_WIDTH,
-        height: DEFAULT_HEIGHT,
+        x,
+        y,
+        width: width.max(MIN_WIDTH),
+        height: height.max(MIN_HEIGHT),
         docked_edge: None,
         created_at: now,
         updated_at: now,
     }
+}
+
+fn create_default_note(offset_index: usize) -> Note {
+    let step = (offset_index % 6) as f64 * 28.0;
+    create_note_with_geometry(120.0 + step, 120.0 + step, DEFAULT_WIDTH, DEFAULT_HEIGHT)
 }
 
 fn persist_notes(path: &PathBuf, notes: &[Note]) {
@@ -117,8 +136,18 @@ fn persist_notes(path: &PathBuf, notes: &[Note]) {
 
 fn load_notes_from_disk(path: &PathBuf) -> Vec<Note> {
     if let Ok(raw) = fs::read_to_string(path) {
-        if let Ok(notes) = serde_json::from_str::<Vec<Note>>(&raw) {
+        if let Ok(mut notes) = serde_json::from_str::<Vec<Note>>(&raw) {
             if !notes.is_empty() {
+                // 启动时兜底：贴边态必须与置顶态保持一致，归档态不允许残留贴边
+                for n in &mut notes {
+                    if n.status == "archived" {
+                        n.docked_edge = None;
+                    } else if n.docked_edge.is_some() && !n.pinned {
+                        n.pinned = true;
+                    }
+                    n.width = n.width.max(MIN_WIDTH);
+                    n.height = n.height.max(MIN_HEIGHT);
+                }
                 return notes;
             }
         }
@@ -142,21 +171,108 @@ fn apply_glass_effect(window: &WebviewWindow) {
     }
 }
 
-fn get_monitor_logical_bounds(app: &AppHandle, win: &WebviewWindow) -> Option<(f64, f64, f64)> {
+fn get_monitor_logical_bounds(app: &AppHandle, win: Option<&WebviewWindow>) -> Option<MonitorBounds> {
     let monitor = win
-        .current_monitor()
-        .ok()
-        .flatten()
+        .and_then(|w| w.current_monitor().ok().flatten())
         .or_else(|| app.primary_monitor().ok().flatten())?;
-    let scale = win.scale_factor().unwrap_or(1.0);
+    let scale = win
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or_else(|| monitor.scale_factor());
+    let safe_scale = if scale > 0.0 { scale } else { 1.0 };
     let m_pos = monitor.position();
     let m_size = monitor.size();
-    let m_left = m_pos.x as f64 / scale;
-    let m_right = (m_pos.x as f64 + m_size.width as f64) / scale;
-    Some((m_left, m_right, scale))
+    Some(MonitorBounds {
+        left: m_pos.x as f64 / safe_scale,
+        right: (m_pos.x as f64 + m_size.width as f64) / safe_scale,
+        top: m_pos.y as f64 / safe_scale,
+        bottom: (m_pos.y as f64 + m_size.height as f64) / safe_scale,
+        scale: safe_scale,
+    })
 }
 
-fn apply_dock_position(app: &AppHandle, note: &Note, expanded: bool) {
+/// 将便签坐标钳制到当前显示器安全可见区域内；
+/// 当 `avoid_dock_edges` 为 true 时，左右至少留出 UNDOCK_INWARD_MARGIN，避免误触贴边或卡在屏幕外。
+fn clamp_to_monitor_safe_pos(
+    bounds: MonitorBounds,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    avoid_dock_edges: bool,
+) -> (f64, f64) {
+    let w = width.max(MIN_WIDTH);
+    let h = height.max(MIN_HEIGHT);
+    let margin_x = if avoid_dock_edges {
+        UNDOCK_INWARD_MARGIN
+    } else {
+        4.0
+    };
+    let min_x = bounds.left + margin_x;
+    let max_x = (bounds.right - w - margin_x).max(min_x);
+    let min_y = bounds.top + TOP_SAFE_MARGIN;
+    let max_y = (bounds.bottom - h - BOTTOM_SAFE_MARGIN).max(min_y);
+    (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+}
+
+/// 计算贴边便签解除贴边时的就地安全位置：紧贴原本所在的那一侧边缘内侧，绝不乱跳到屏幕另一端。
+fn compute_in_place_undock_pos(
+    app: &AppHandle,
+    win: Option<&WebviewWindow>,
+    note: &Note,
+    previous_edge: Option<&str>,
+) -> (f64, f64) {
+    let full_w = note.width.max(MIN_WIDTH);
+    let full_h = note.height.max(MIN_HEIGHT);
+    if let Some(bounds) = get_monitor_logical_bounds(app, win) {
+        let desired_x = match previous_edge {
+            Some("left") => bounds.left + UNDOCK_INWARD_MARGIN,
+            Some("right") => bounds.right - full_w - UNDOCK_INWARD_MARGIN,
+            _ => note.x,
+        };
+        clamp_to_monitor_safe_pos(bounds, desired_x, note.y, full_w, full_h, true)
+    } else {
+        (note.x.max(UNDOCK_INWARD_MARGIN), note.y.max(TOP_SAFE_MARGIN))
+    }
+}
+
+fn mark_programmatic_move(state: &AppState, note_id: &str) {
+    state.programmatic_move_until.lock().unwrap().insert(
+        note_id.to_string(),
+        Instant::now() + Duration::from_millis(PROGRAMMATIC_MOVE_GUARD_MS),
+    );
+}
+
+fn hold_dock_expanded(state: &AppState, note_id: &str, ms: u64) {
+    state.dock_hold_until.lock().unwrap().insert(
+        note_id.to_string(),
+        Instant::now() + Duration::from_millis(ms),
+    );
+    state
+        .outside_ticks
+        .lock()
+        .unwrap()
+        .insert(note_id.to_string(), 0);
+}
+
+fn clear_dock_runtime_state(state: &AppState, note_id: &str) {
+    state.dock_collapsed.lock().unwrap().remove(note_id);
+    state.dock_hold_until.lock().unwrap().remove(note_id);
+    state.editing_notes.lock().unwrap().remove(note_id);
+    state.outside_ticks.lock().unwrap().remove(note_id);
+}
+
+fn emit_dock_state(app: &AppHandle, note_id: &str, docked_edge: Option<String>, collapsed: bool) {
+    let _ = app.emit(
+        "dock-state-changed",
+        DockStatePayload {
+            note_id: note_id.to_string(),
+            docked_edge,
+            collapsed,
+        },
+    );
+}
+
+fn apply_dock_position(app: &AppHandle, note: &Note, expanded: bool, hold_ms: Option<u64>) {
     let edge = match note.docked_edge.as_deref() {
         Some(e) => e.to_string(),
         None => return,
@@ -167,47 +283,85 @@ fn apply_dock_position(app: &AppHandle, note: &Note, expanded: bool) {
         None => return,
     };
 
-    if let Some((m_left, m_right, _scale)) = get_monitor_logical_bounds(app, &win) {
-        let full_w = note.width.max(240.0);
-        let full_h = note.height.max(180.0);
+    if let Some(bounds) = get_monitor_logical_bounds(app, Some(&win)) {
+        let full_w = note.width.max(MIN_WIDTH);
+        let full_h = note.height.max(MIN_HEIGHT);
+        let (_, safe_y) = clamp_to_monitor_safe_pos(bounds, note.x, note.y, full_w, full_h, false);
 
         let target_x = match (edge.as_str(), expanded) {
-            ("left", true) => m_left + 4.0,
-            ("left", false) => m_left - full_w + COLLAPSED_VISIBLE_PX,
-            ("right", true) => m_right - full_w - 4.0,
-            ("right", false) => m_right - COLLAPSED_VISIBLE_PX,
+            ("left", true) => bounds.left + 4.0,
+            ("left", false) => bounds.left - full_w + COLLAPSED_VISIBLE_PX,
+            ("right", true) => bounds.right - full_w - 4.0,
+            ("right", false) => bounds.right - COLLAPSED_VISIBLE_PX,
             _ => note.x,
         };
 
         let state = app.state::<AppState>();
-        {
-            let mut guard = state.programmatic_move_until.lock().unwrap();
-            guard.insert(
-                note.id.clone(),
-                Instant::now() + Duration::from_millis(PROGRAMMATIC_MOVE_GUARD_MS),
-            );
-        }
-        {
-            let mut collapsed_map = state.dock_collapsed.lock().unwrap();
-            collapsed_map.insert(note.id.clone(), !expanded);
-        }
-        {
-            let mut ticks = state.outside_ticks.lock().unwrap();
-            ticks.insert(note.id.clone(), 0);
+        mark_programmatic_move(&state, &note.id);
+        state
+            .dock_collapsed
+            .lock()
+            .unwrap()
+            .insert(note.id.clone(), !expanded);
+        state.outside_ticks.lock().unwrap().insert(note.id.clone(), 0);
+        if expanded {
+            if let Some(ms) = hold_ms {
+                hold_dock_expanded(&state, &note.id, ms);
+            }
+        } else {
+            state.dock_hold_until.lock().unwrap().remove(&note.id);
         }
 
-        let _ = win.set_position(LogicalPosition::new(target_x, note.y));
+        // 贴边态始终与置顶保持一致
+        let _ = win.set_always_on_top(note.pinned);
         let _ = win.set_size(LogicalSize::new(full_w, full_h));
+        let _ = win.set_position(LogicalPosition::new(target_x, safe_y));
 
-        let _ = app.emit(
-            "dock-state-changed",
-            DockStatePayload {
-                note_id: note.id.clone(),
-                docked_edge: Some(edge),
-                collapsed: !expanded,
-            },
-        );
+        emit_dock_state(app, &note.id, Some(edge), !expanded);
     }
+}
+
+/// 统一执行解除贴边逻辑：就地微调到边缘内侧安全位置，不改变未指定属性，彻底清理贴边运行时状态。
+fn perform_undock_in_place(app: &AppHandle, note_id: &str) {
+    let state = app.state::<AppState>();
+    let win = app.get_webview_window(&note_window_label(note_id));
+
+    let updated = {
+        let mut notes = state.notes.lock().unwrap();
+        if let Some(n) = notes.iter_mut().find(|n| n.id == note_id) {
+            let prev_edge = n.docked_edge.clone();
+            let (safe_x, safe_y) =
+                compute_in_place_undock_pos(app, win.as_ref(), n, prev_edge.as_deref());
+            n.docked_edge = None;
+            n.x = safe_x;
+            n.y = safe_y;
+            n.updated_at = now_ms();
+            let cloned = n.clone();
+            persist_notes(&state.storage_path, &notes);
+            Some(cloned)
+        } else {
+            None
+        }
+    };
+
+    clear_dock_runtime_state(&state, note_id);
+    state
+        .dock_collapsed
+        .lock()
+        .unwrap()
+        .insert(note_id.to_string(), false);
+
+    if let (Some(w), Some(n)) = (win, updated) {
+        mark_programmatic_move(&state, note_id);
+        let _ = w.set_always_on_top(n.pinned);
+        let _ = w.set_size(LogicalSize::new(
+            n.width.max(MIN_WIDTH),
+            n.height.max(MIN_HEIGHT),
+        ));
+        let _ = w.set_position(LogicalPosition::new(n.x, n.y));
+    }
+
+    emit_dock_state(app, note_id, None, false);
 }
 
 fn start_dock_watcher(app: AppHandle) {
@@ -243,20 +397,20 @@ fn start_dock_watcher(app: AppHandle) {
                 continue;
             }
 
-            let (m_left, m_right, scale) = match get_monitor_logical_bounds(&app, &win) {
+            let bounds = match get_monitor_logical_bounds(&app, Some(&win)) {
                 Some(b) => b,
                 None => continue,
             };
 
-            let cx = cursor_phys.x / scale;
-            let cy = cursor_phys.y / scale;
+            let cx = cursor_phys.x / bounds.scale;
+            let cy = cursor_phys.y / bounds.scale;
 
             let (wx, wy, ww, wh) = match (win.outer_position(), win.outer_size()) {
                 (Ok(p), Ok(s)) => (
-                    p.x as f64 / scale,
-                    p.y as f64 / scale,
-                    s.width as f64 / scale,
-                    s.height as f64 / scale,
+                    p.x as f64 / bounds.scale,
+                    p.y as f64 / bounds.scale,
+                    s.width as f64 / bounds.scale,
+                    s.height as f64 / bounds.scale,
                 ),
                 _ => (note.x, note.y, note.width, note.height),
             };
@@ -274,21 +428,31 @@ fn start_dock_watcher(app: AppHandle) {
                 // 切桌面或退出全屏后，系统级全局光标检测不依赖 WebView mouseenter，保证 100% 呼出
                 let edge = note.docked_edge.as_deref().unwrap_or("");
                 let in_vertical_band =
-                    cy >= note.y - 16.0 && cy <= note.y + note.height.max(180.0) + 16.0;
+                    cy >= wy - 16.0 && cy <= wy + wh.max(MIN_HEIGHT) + 16.0;
                 let in_edge_strip = match edge {
-                    "left" => cx <= m_left + 20.0 && in_vertical_band,
-                    "right" => cx >= m_right - 20.0 && in_vertical_band,
+                    "left" => cx >= bounds.left - 4.0 && cx <= bounds.left + 20.0 && in_vertical_band,
+                    "right" => {
+                        cx >= bounds.right - 20.0 && cx <= bounds.right + 4.0 && in_vertical_band
+                    }
                     _ => false,
                 };
                 let in_window_rect =
                     cx >= wx - 4.0 && cx <= wx + ww + 4.0 && cy >= wy - 4.0 && cy <= wy + wh + 4.0;
 
                 if in_edge_strip || in_window_rect {
-                    apply_dock_position(&app, &note, true);
+                    apply_dock_position(&app, &note, true, None);
                 }
             } else {
+                // 正在编辑、菜单打开、程序刚展开缓冲期内，绝不误缩回
                 let is_editing = state.editing_notes.lock().unwrap().contains(&note.id);
-                if is_editing {
+                let in_hold = state
+                    .dock_hold_until
+                    .lock()
+                    .unwrap()
+                    .get(&note.id)
+                    .map(|&until| Instant::now() < until)
+                    .unwrap_or(false);
+                if is_editing || in_hold {
                     state.outside_ticks.lock().unwrap().insert(note.id.clone(), 0);
                     continue;
                 }
@@ -308,7 +472,7 @@ fn start_dock_watcher(app: AppHandle) {
                         *entry
                     };
                     if count >= COLLAPSE_OUTSIDE_TICKS {
-                        apply_dock_position(&app, &note, false);
+                        apply_dock_position(&app, &note, false, None);
                     }
                 }
             }
@@ -318,15 +482,56 @@ fn start_dock_watcher(app: AppHandle) {
 
 fn spawn_or_focus_note_window(app: &AppHandle, note: &Note) -> Result<(), String> {
     let label = note_window_label(&note.id);
+    let state = app.state::<AppState>();
+
     if let Some(existing) = app.get_webview_window(&label) {
         let _ = existing.set_always_on_top(note.pinned);
-        let _ = existing.show();
-        let _ = existing.set_focus();
         if note.docked_edge.is_some() {
-            apply_dock_position(app, note, true);
+            let _ = existing.show();
+            let _ = existing.set_focus();
+            apply_dock_position(app, note, true, Some(1800));
+        } else {
+            // 非贴边便签打开/恢复时，强制钳制在安全可见区域内并清理任何残留贴边态
+            let full_w = note.width.max(MIN_WIDTH);
+            let full_h = note.height.max(MIN_HEIGHT);
+            let (safe_x, safe_y) =
+                if let Some(bounds) = get_monitor_logical_bounds(app, Some(&existing)) {
+                    clamp_to_monitor_safe_pos(bounds, note.x, note.y, full_w, full_h, true)
+                } else {
+                    (note.x.max(UNDOCK_INWARD_MARGIN), note.y.max(TOP_SAFE_MARGIN))
+                };
+
+            mark_programmatic_move(&state, &note.id);
+            clear_dock_runtime_state(&state, &note.id);
+            state
+                .dock_collapsed
+                .lock()
+                .unwrap()
+                .insert(note.id.clone(), false);
+
+            let _ = existing.set_size(LogicalSize::new(full_w, full_h));
+            let _ = existing.set_position(LogicalPosition::new(safe_x, safe_y));
+            let _ = existing.show();
+            let _ = existing.set_focus();
+            emit_dock_state(app, &note.id, None, false);
         }
         return Ok(());
     }
+
+    let full_w = note.width.max(MIN_WIDTH);
+    let full_h = note.height.max(MIN_HEIGHT);
+    let (init_x, init_y) = if let Some(bounds) = get_monitor_logical_bounds(app, None) {
+        clamp_to_monitor_safe_pos(
+            bounds,
+            note.x,
+            note.y,
+            full_w,
+            full_h,
+            note.docked_edge.is_none(),
+        )
+    } else {
+        (note.x.max(UNDOCK_INWARD_MARGIN), note.y.max(TOP_SAFE_MARGIN))
+    };
 
     let url = format!("index.html?window=note&id={}", note.id);
     let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
@@ -336,14 +541,24 @@ fn spawn_or_focus_note_window(app: &AppHandle, note: &Note) -> Result<(), String
         .always_on_top(note.pinned)
         .skip_taskbar(true)
         .resizable(true)
-        .min_inner_size(240.0, 180.0)
-        .inner_size(note.width.max(240.0), note.height.max(180.0))
-        .position(note.x, note.y)
+        .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
+        .inner_size(full_w, full_h)
+        .position(init_x, init_y)
         .shadow(true)
         .build()
         .map_err(|e| e.to_string())?;
 
     apply_glass_effect(&win);
+
+    if note.docked_edge.is_some() {
+        apply_dock_position(app, note, true, Some(1500));
+    } else {
+        state
+            .dock_collapsed
+            .lock()
+            .unwrap()
+            .insert(note.id.clone(), false);
+    }
 
     let app_handle = app.clone();
     let note_id = note.id.clone();
@@ -354,6 +569,8 @@ fn spawn_or_focus_note_window(app: &AppHandle, note: &Note) -> Result<(), String
             api.prevent_close();
             let _ = win_clone.hide();
             let state = app_handle.state::<AppState>();
+            state.editing_notes.lock().unwrap().remove(&note_id);
+            state.outside_ticks.lock().unwrap().insert(note_id.clone(), 0);
             {
                 let mut notes = state.notes.lock().unwrap();
                 if let Some(n) = notes.iter_mut().find(|n| n.id == note_id) {
@@ -371,6 +588,9 @@ fn spawn_or_focus_note_window(app: &AppHandle, note: &Note) -> Result<(), String
             state.editing_notes.lock().unwrap().remove(&note_id);
         }
         WindowEvent::Moved(pos) => {
+            if !win_clone.is_visible().unwrap_or(false) {
+                return;
+            }
             let state = app_handle.state::<AppState>();
             // 程序主动滑动期间忽略所有系统回调事件
             {
@@ -400,21 +620,21 @@ fn spawn_or_focus_note_window(app: &AppHandle, note: &Note) -> Result<(), String
             let ly = pos.y as f64 / scale;
 
             let mut next_dock: Option<String> = None;
-            if let Some((m_left, m_right, _)) = get_monitor_logical_bounds(&app_handle, &win_clone)
-            {
+            if let Some(bounds) = get_monitor_logical_bounds(&app_handle, Some(&win_clone)) {
                 let w_width = win_clone
                     .outer_size()
                     .map(|s| s.width as f64 / scale)
                     .unwrap_or(DEFAULT_WIDTH);
 
-                if lx <= m_left + EDGE_SNAP_THRESHOLD {
+                if lx <= bounds.left + EDGE_SNAP_THRESHOLD {
                     next_dock = Some("left".to_string());
-                } else if lx + w_width >= m_right - EDGE_SNAP_THRESHOLD {
+                } else if lx + w_width >= bounds.right - EDGE_SNAP_THRESHOLD {
                     next_dock = Some("right".to_string());
                 }
             }
 
             let mut dock_changed = false;
+            let mut auto_pinned = false;
             {
                 let mut notes = state.notes.lock().unwrap();
                 if let Some(n) = notes.iter_mut().find(|n| n.id == note_id) {
@@ -423,9 +643,24 @@ fn spawn_or_focus_note_window(app: &AppHandle, note: &Note) -> Result<(), String
                     if n.docked_edge != next_dock {
                         n.docked_edge = next_dock.clone();
                         dock_changed = true;
+                        // 拖到屏幕边缘进入贴边隐藏时，自动开启置顶，保证随时能在任意应用上层呼出
+                        if next_dock.is_some() && !n.pinned {
+                            n.pinned = true;
+                            auto_pinned = true;
+                        }
                     }
                 }
                 persist_notes(&state.storage_path, &notes);
+            }
+
+            if auto_pinned {
+                let _ = win_clone.set_always_on_top(true);
+                let _ = app_handle.emit("notes-updated", ());
+            }
+
+            if next_dock.is_some() {
+                // 拖动贴边便签时短暂保持展开，避免拖拽途中误缩回
+                hold_dock_expanded(&state, &note_id, 500);
             }
 
             if dock_changed {
@@ -439,17 +674,13 @@ fn spawn_or_focus_note_window(app: &AppHandle, note: &Note) -> Result<(), String
                     .lock()
                     .unwrap()
                     .insert(note_id.clone(), 0);
-                let _ = app_handle.emit(
-                    "dock-state-changed",
-                    DockStatePayload {
-                        note_id: note_id.clone(),
-                        docked_edge: next_dock,
-                        collapsed: false,
-                    },
-                );
+                emit_dock_state(&app_handle, &note_id, next_dock, false);
             }
         }
         WindowEvent::Resized(size) => {
+            if !win_clone.is_visible().unwrap_or(false) {
+                return;
+            }
             let scale = win_clone.scale_factor().unwrap_or(1.0);
             let lw = size.width as f64 / scale;
             let lh = size.height as f64 / scale;
@@ -457,12 +688,16 @@ fn spawn_or_focus_note_window(app: &AppHandle, note: &Note) -> Result<(), String
                 return;
             }
             let state = app_handle.state::<AppState>();
-            let mut notes = state.notes.lock().unwrap();
-            if let Some(n) = notes.iter_mut().find(|n| n.id == note_id) {
-                n.width = lw;
-                n.height = lh;
+            // 调整大小期间防止贴边便签中途缩回
+            hold_dock_expanded(&state, &note_id, 600);
+            {
+                let mut notes = state.notes.lock().unwrap();
+                if let Some(n) = notes.iter_mut().find(|n| n.id == note_id) {
+                    n.width = lw.max(MIN_WIDTH);
+                    n.height = lh.max(MIN_HEIGHT);
+                }
+                persist_notes(&state.storage_path, &notes);
             }
-            persist_notes(&state.storage_path, &notes);
         }
         _ => {}
     });
@@ -526,6 +761,8 @@ fn toggle_all_active_windows(app: &AppHandle) {
     if any_visible {
         for note in &notes_snapshot {
             let label = note_window_label(&note.id);
+            state.editing_notes.lock().unwrap().remove(&note.id);
+            state.outside_ticks.lock().unwrap().insert(note.id.clone(), 0);
             if let Some(win) = app.get_webview_window(&label) {
                 let _ = win.hide();
             }
@@ -603,10 +840,69 @@ fn save_note_content(
 }
 
 #[tauri::command]
-fn create_new_note(app: AppHandle, state: State<AppState>) -> Result<Note, String> {
+fn create_new_note(
+    app: AppHandle,
+    state: State<AppState>,
+    source_note_id: Option<String>,
+) -> Result<Note, String> {
     let created = {
         let mut notes = state.notes.lock().unwrap();
-        let note = create_default_note(notes.len());
+        let note = if let Some(src_id) = source_note_id.as_deref() {
+            if let Some(src) = notes.iter().find(|n| n.id == src_id).cloned() {
+                let src_win = app.get_webview_window(&note_window_label(src_id));
+                // 优先读取来源便签当前实时窗口尺寸，确保与被点击的便签大小完全一致
+                let (w, h) = src_win
+                    .as_ref()
+                    .and_then(|w| {
+                        let scale = w.scale_factor().ok()?;
+                        let safe_scale = if scale > 0.0 { scale } else { 1.0 };
+                        let s = w.inner_size().ok()?;
+                        Some((
+                            (s.width as f64 / safe_scale).max(MIN_WIDTH),
+                            (s.height as f64 / safe_scale).max(MIN_HEIGHT),
+                        ))
+                    })
+                    .unwrap_or((src.width.max(MIN_WIDTH), src.height.max(MIN_HEIGHT)));
+
+                let (base_x, base_y) = src_win
+                    .as_ref()
+                    .and_then(|w| {
+                        let scale = w.scale_factor().ok()?;
+                        let safe_scale = if scale > 0.0 { scale } else { 1.0 };
+                        let p = w.outer_position().ok()?;
+                        Some((p.x as f64 / safe_scale, p.y as f64 / safe_scale))
+                    })
+                    .unwrap_or((src.x, src.y));
+
+                let desired_x = if src.docked_edge.as_deref() == Some("right") {
+                    base_x - 28.0
+                } else {
+                    base_x + 28.0
+                };
+                let desired_y = base_y + 28.0;
+
+                let (safe_x, safe_y) =
+                    if let Some(bounds) = get_monitor_logical_bounds(&app, src_win.as_ref()) {
+                        clamp_to_monitor_safe_pos(bounds, desired_x, desired_y, w, h, true)
+                    } else {
+                        (desired_x.max(UNDOCK_INWARD_MARGIN), desired_y.max(TOP_SAFE_MARGIN))
+                    };
+
+                create_note_with_geometry(safe_x, safe_y, w, h)
+            } else {
+                create_default_note(notes.len())
+            }
+        } else {
+            let mut n = create_default_note(notes.len());
+            if let Some(bounds) = get_monitor_logical_bounds(&app, None) {
+                let (safe_x, safe_y) =
+                    clamp_to_monitor_safe_pos(bounds, n.x, n.y, n.width, n.height, true);
+                n.x = safe_x;
+                n.y = safe_y;
+            }
+            n
+        };
+
         notes.push(note.clone());
         persist_notes(&state.storage_path, &notes);
         note
@@ -623,17 +919,26 @@ fn set_note_pinned(
     note_id: String,
     pinned: bool,
 ) -> Result<(), String> {
+    let mut should_undock = false;
     {
         let mut notes = state.notes.lock().unwrap();
         if let Some(n) = notes.iter_mut().find(|n| n.id == note_id) {
             n.pinned = pinned;
+            if !pinned && n.docked_edge.is_some() {
+                should_undock = true;
+            }
             n.updated_at = now_ms();
         }
         persist_notes(&state.storage_path, &notes);
     }
-    if let Some(win) = app.get_webview_window(&note_window_label(&note_id)) {
+
+    if should_undock {
+        // 取消置顶时，若便签处于贴边态，就地解除贴边，避免变成被其他窗口盖住的“死贴边”
+        perform_undock_in_place(&app, &note_id);
+    } else if let Some(win) = app.get_webview_window(&note_window_label(&note_id)) {
         let _ = win.set_always_on_top(pinned);
     }
+
     let _ = app.emit("notes-updated", ());
     Ok(())
 }
@@ -665,6 +970,8 @@ fn hide_note_window(
         }
         persist_notes(&state.storage_path, &notes);
     }
+    state.editing_notes.lock().unwrap().remove(&note_id);
+    state.outside_ticks.lock().unwrap().insert(note_id.clone(), 0);
     if let Some(win) = app.get_webview_window(&note_window_label(&note_id)) {
         let _ = win.hide();
     }
@@ -678,6 +985,7 @@ fn open_note_window(
     state: State<AppState>,
     note_id: String,
 ) -> Result<(), String> {
+    let win = app.get_webview_window(&note_window_label(&note_id));
     let target = {
         let mut notes = state.notes.lock().unwrap();
         let n = notes
@@ -685,6 +993,15 @@ fn open_note_window(
             .find(|n| n.id == note_id)
             .ok_or_else(|| "未找到该便签".to_string())?;
         n.status = "active".to_string();
+        // 非贴边便签打开/恢复前确保坐标位于安全可见区，防止任何旧数据卡在边缘
+        if n.docked_edge.is_none() {
+            if let Some(bounds) = get_monitor_logical_bounds(&app, win.as_ref()) {
+                let (safe_x, safe_y) =
+                    clamp_to_monitor_safe_pos(bounds, n.x, n.y, n.width, n.height, true);
+                n.x = safe_x;
+                n.y = safe_y;
+            }
+        }
         n.updated_at = now_ms();
         let cloned = n.clone();
         persist_notes(&state.storage_path, &notes);
@@ -701,20 +1018,36 @@ fn archive_note(
     state: State<AppState>,
     note_id: String,
 ) -> Result<(), String> {
-    {
+    let win = app.get_webview_window(&note_window_label(&note_id));
+    let safe_pos = {
         let mut notes = state.notes.lock().unwrap();
-        if let Some(n) = notes.iter_mut().find(|n| n.id == note_id) {
+        let pos = if let Some(n) = notes.iter_mut().find(|n| n.id == note_id) {
+            let prev_edge = n.docked_edge.clone();
+            let (safe_x, safe_y) =
+                compute_in_place_undock_pos(&app, win.as_ref(), n, prev_edge.as_deref());
             n.status = "archived".to_string();
             n.docked_edge = None;
+            n.x = safe_x;
+            n.y = safe_y;
             n.updated_at = now_ms();
-        }
+            Some((safe_x, safe_y, n.width.max(MIN_WIDTH), n.height.max(MIN_HEIGHT)))
+        } else {
+            None
+        };
         persist_notes(&state.storage_path, &notes);
+        pos
+    };
+
+    clear_dock_runtime_state(&state, &note_id);
+    if let Some(w) = win {
+        mark_programmatic_move(&state, &note_id);
+        if let Some((sx, sy, sw, sh)) = safe_pos {
+            let _ = w.set_size(LogicalSize::new(sw, sh));
+            let _ = w.set_position(LogicalPosition::new(sx, sy));
+        }
+        let _ = w.hide();
     }
-    state.dock_collapsed.lock().unwrap().remove(&note_id);
-    state.editing_notes.lock().unwrap().remove(&note_id);
-    if let Some(win) = app.get_webview_window(&note_window_label(&note_id)) {
-        let _ = win.hide();
-    }
+    emit_dock_state(&app, &note_id, None, false);
     let _ = app.emit("notes-updated", ());
     Ok(())
 }
@@ -725,6 +1058,15 @@ fn restore_note(
     state: State<AppState>,
     note_id: String,
 ) -> Result<(), String> {
+    // 恢复归档便签前强制确保为非贴边态，并钳制到屏幕内安全位置
+    {
+        let mut notes = state.notes.lock().unwrap();
+        if let Some(n) = notes.iter_mut().find(|n| n.id == note_id) {
+            n.docked_edge = None;
+        }
+        persist_notes(&state.storage_path, &notes);
+    }
+    clear_dock_runtime_state(&state, &note_id);
     open_note_window(app, state, note_id)
 }
 
@@ -739,8 +1081,7 @@ fn delete_note(
         notes.retain(|n| n.id != note_id);
         persist_notes(&state.storage_path, &notes);
     }
-    state.dock_collapsed.lock().unwrap().remove(&note_id);
-    state.editing_notes.lock().unwrap().remove(&note_id);
+    clear_dock_runtime_state(&state, &note_id);
     if let Some(win) = app.get_webview_window(&note_window_label(&note_id)) {
         let _ = win.destroy();
     }
@@ -777,49 +1118,18 @@ fn set_dock_peek(
         .cloned()
         .ok_or_else(|| "未找到该便签".to_string())?;
 
-    apply_dock_position(&app, &note, expanded);
+    if note.status != "active" || note.docked_edge.is_none() {
+        return Ok(());
+    }
+
+    apply_dock_position(&app, &note, expanded, None);
     Ok(())
 }
 
 #[tauri::command]
-fn undock_note(
-    app: AppHandle,
-    state: State<AppState>,
-    note_id: String,
-) -> Result<(), String> {
-    let mut target_y = 120.0;
-    {
-        let mut notes = state.notes.lock().unwrap();
-        if let Some(n) = notes.iter_mut().find(|n| n.id == note_id) {
-            n.docked_edge = None;
-            n.x = 140.0;
-            target_y = n.y;
-        }
-        persist_notes(&state.storage_path, &notes);
-    }
-
-    state.dock_collapsed.lock().unwrap().insert(note_id.clone(), false);
-    state.outside_ticks.lock().unwrap().insert(note_id.clone(), 0);
-
-    if let Some(win) = app.get_webview_window(&note_window_label(&note_id)) {
-        {
-            let mut guard = state.programmatic_move_until.lock().unwrap();
-            guard.insert(
-                note_id.clone(),
-                Instant::now() + Duration::from_millis(PROGRAMMATIC_MOVE_GUARD_MS),
-            );
-        }
-        let _ = win.set_position(LogicalPosition::new(140.0, target_y));
-    }
-
-    let _ = app.emit(
-        "dock-state-changed",
-        DockStatePayload {
-            note_id,
-            docked_edge: None,
-            collapsed: false,
-        },
-    );
+fn undock_note(app: AppHandle, note_id: String) -> Result<(), String> {
+    perform_undock_in_place(&app, &note_id);
+    let _ = app.emit("notes-updated", ());
     Ok(())
 }
 
@@ -844,6 +1154,7 @@ pub fn run() {
                 storage_path,
                 programmatic_move_until: Mutex::new(HashMap::new()),
                 dock_collapsed: Mutex::new(HashMap::new()),
+                dock_hold_until: Mutex::new(HashMap::new()),
                 editing_notes: Mutex::new(HashSet::new()),
                 outside_ticks: Mutex::new(HashMap::new()),
             });
@@ -881,7 +1192,19 @@ pub fn run() {
                         let state = app.state::<AppState>();
                         let created = {
                             let mut notes = state.notes.lock().unwrap();
-                            let note = create_default_note(notes.len());
+                            let mut note = create_default_note(notes.len());
+                            if let Some(bounds) = get_monitor_logical_bounds(app, None) {
+                                let (sx, sy) = clamp_to_monitor_safe_pos(
+                                    bounds,
+                                    note.x,
+                                    note.y,
+                                    note.width,
+                                    note.height,
+                                    true,
+                                );
+                                note.x = sx;
+                                note.y = sy;
+                            }
                             notes.push(note.clone());
                             persist_notes(&state.storage_path, &notes);
                             note
@@ -923,8 +1246,24 @@ pub fn run() {
                 .collect();
 
             if active_notes.is_empty() {
-                if let Some(first) = initial_notes.first() {
-                    let _ = spawn_or_focus_note_window(app.handle(), first);
+                let state = app.state::<AppState>();
+                let mut notes = state.notes.lock().unwrap();
+                if let Some(latest_hidden) = notes
+                    .iter_mut()
+                    .filter(|n| n.status != "archived")
+                    .max_by_key(|n| n.updated_at)
+                {
+                    latest_hidden.status = "active".to_string();
+                    let restored = latest_hidden.clone();
+                    persist_notes(&state.storage_path, &notes);
+                    drop(notes);
+                    let _ = spawn_or_focus_note_window(app.handle(), &restored);
+                } else {
+                    let created = create_default_note(notes.len());
+                    notes.push(created.clone());
+                    persist_notes(&state.storage_path, &notes);
+                    drop(notes);
+                    let _ = spawn_or_focus_note_window(app.handle(), &created);
                 }
             } else {
                 for note in &active_notes {

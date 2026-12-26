@@ -102,7 +102,6 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
 
   const isEditingRef = useRef(false);
   const [isEditing, setIsEditing] = useState(false);
-  const collapseTimerRef = useRef<number | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const textareaRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
 
@@ -119,6 +118,9 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
       setBlocks(normalized);
       setPinned(loaded.pinned);
       setDockedEdge(loaded.dockedEdge);
+      if (!loaded.dockedEdge) {
+        setIsCollapsed(false);
+      }
     }
   }, [noteId]);
 
@@ -488,7 +490,7 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
   };
 
   const handleNewNote = async () => {
-    await createNewNote();
+    await createNewNote(noteId);
   };
 
   const handleHide = async () => {
@@ -513,12 +515,8 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
     await undockNote(noteId);
   };
 
-  // 贴边自动滑出 / 缩回控制
+  // 贴边展开作为即时触发，缩回统一由 Rust 系统级光标监听控制，避免前后端双计时器冲突
   const handleMouseEnterWindow = () => {
-    if (collapseTimerRef.current) {
-      window.clearTimeout(collapseTimerRef.current);
-      collapseTimerRef.current = null;
-    }
     if (dockedEdge && isCollapsed) {
       setIsCollapsed(false);
       setDockPeek(noteId, true).catch(console.error);
@@ -528,13 +526,6 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
   const handleMouseLeaveWindow = () => {
     setHeaderHovered(false);
     setFooterHovered(false);
-    if (!dockedEdge || isEditingRef.current || menuOpen) return;
-    collapseTimerRef.current = window.setTimeout(() => {
-      if (!isEditingRef.current && !menuOpen) {
-        setIsCollapsed(true);
-        setDockPeek(noteId, false).catch(console.error);
-      }
-    }, 260);
   };
 
   const showToolbar = headerHovered || menuOpen;
@@ -588,7 +579,13 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
             <button
               type="button"
               onClick={handleTogglePin}
-              title={pinned ? "已置顶（点击取消置顶）" : "未置顶（点击置顶）"}
+              title={
+                pinned
+                  ? dockedEdge
+                    ? "已置顶（贴边中，取消置顶将同时解除贴边）"
+                    : "已置顶（点击取消置顶）"
+                  : "未置顶（点击置顶）"
+              }
               className={`p-1.5 rounded-lg transition-colors ${
                 pinned
                   ? "text-amber-600 dark:text-amber-400 bg-amber-500/10 hover:bg-amber-500/20"
