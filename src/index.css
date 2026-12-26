@@ -68,3 +68,32 @@ body,
     border: 1px solid rgba(255, 255, 255, 0.16);
   }
 }
+
+/* 纯 CSS 零重排自动增高输入框，消除打字卡顿 */
+.mano-autogrow {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+
+.mano-autogrow::after {
+  content: attr(data-value) " ";
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  visibility: hidden;
+  grid-area: 1 / 1 / 2 / 2;
+  font: inherit;
+  line-height: inherit;
+  padding: 0;
+}
+
+.mano-autogrow > textarea {
+  grid-area: 1 / 1 / 2 / 2;
+  width: 100%;
+  resize: none;
+  overflow: hidden;
+  font: inherit;
+  line-height: inherit;
+  padding: 0;
+}
