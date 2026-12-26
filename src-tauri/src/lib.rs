@@ -80,12 +80,20 @@ fn create_default_note(offset_index: usize) -> Note {
     let step = (offset_index % 6) as f64 * 28.0;
     Note {
         id: Uuid::new_v4().to_string(),
-        blocks: vec![NoteBlock {
-            id: Uuid::new_v4().to_string(),
-            block_type: "text".to_string(),
-            text: String::new(),
-            checked: None,
-        }],
+        blocks: vec![
+            NoteBlock {
+                id: Uuid::new_v4().to_string(),
+                block_type: "text".to_string(),
+                text: String::new(),
+                checked: None,
+            },
+            NoteBlock {
+                id: Uuid::new_v4().to_string(),
+                block_type: "text".to_string(),
+                text: String::new(),
+                checked: None,
+            },
+        ],
         pinned: true,
         status: "active".to_string(),
         x: 120.0 + step,

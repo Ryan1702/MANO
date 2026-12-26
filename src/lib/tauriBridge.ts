@@ -103,7 +103,7 @@ export async function createNewNote(): Promise<Note> {
   const now = Date.now();
   const created: Note = {
     id: `note-${now.toString(36)}`,
-    blocks: [createBlock("text", "")],
+    blocks: [createBlock("text", ""), createBlock("text", "")],
     pinned: true,
     status: "active",
     x: 140 + (notes.length % 5) * 28,

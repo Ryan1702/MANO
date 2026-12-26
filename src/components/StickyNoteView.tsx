@@ -87,7 +87,10 @@ function isCaretAtVisualBoundary(
 
 export function StickyNoteView({ noteId }: StickyNoteViewProps) {
   const [note, setNote] = useState<Note | null>(null);
-  const [blocks, setBlocks] = useState<NoteBlock[]>([createBlock("text", "")]);
+  const [blocks, setBlocks] = useState<NoteBlock[]>([
+    createBlock("text", ""),
+    createBlock("text", ""),
+  ]);
   const [pinned, setPinned] = useState(true);
   const [dockedEdge, setDockedEdge] = useState<DockEdge>(null);
   const [isCollapsed, setIsCollapsed] = useState(false);
@@ -107,9 +110,13 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
     const loaded = await getNoteById(noteId);
     if (loaded) {
       setNote(loaded);
-      setBlocks(
-        loaded.blocks.length > 0 ? loaded.blocks : [createBlock("text", "")]
-      );
+      const normalized =
+        loaded.blocks.length === 0
+          ? [createBlock("text", ""), createBlock("text", "")]
+          : loaded.blocks.length === 1 && loaded.blocks[0].type === "text"
+          ? [loaded.blocks[0], createBlock("text", "")]
+          : loaded.blocks;
+      setBlocks(normalized);
       setPinned(loaded.pinned);
       setDockedEdge(loaded.dockedEdge);
     }
@@ -352,7 +359,7 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
       }
     }
 
-    // Enter：按光标位置精准拆分行（空待办回车取消待办框）
+    // Enter：按光标位置精准拆分行（空待办回车取消待办框；标题行尾回车若正文为空则直接跳入正文行）
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       if (block.type === "todo" && block.text.trim() === "") {
@@ -366,6 +373,17 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
       }
       const before = block.text.slice(0, selStart);
       const after = block.text.slice(selEnd);
+      if (
+        index === 0 &&
+        block.type === "text" &&
+        after === "" &&
+        blocks.length === 2 &&
+        blocks[1].type === "text" &&
+        blocks[1].text === ""
+      ) {
+        focusBlockAt(blocks[1].id, 0);
+        return;
+      }
       const nextBlock = createBlock(
         block.type === "todo" ? "todo" : "text",
         after,
@@ -444,6 +462,13 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
   const appendTodoBlock = () => {
     const newTodo = createBlock("todo", "");
     updateBlocks((prev) => {
+      if (
+        prev.length === 2 &&
+        prev[1].type === "text" &&
+        prev[1].text.trim() === ""
+      ) {
+        return [prev[0], newTodo];
+      }
       if (
         prev.length === 1 &&
         prev[0].type === "text" &&
@@ -679,61 +704,80 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
           }}
           className="flex-1 overflow-y-auto mano-scroll px-4 pb-8 pt-0.5 space-y-1.5 select-text cursor-text"
         >
-          {blocks.map((block, index) => (
-            <div key={block.id} className="flex items-start gap-2 group">
-              {block.type === "todo" && (
-                <button
-                  type="button"
-                  onClick={() => toggleTodo(block.id)}
-                  aria-label={block.checked ? "取消完成" : "标记完成"}
-                  className={`mt-[3px] w-4 h-4 rounded-[5px] border flex items-center justify-center shrink-0 transition-all ${
-                    block.checked
-                      ? "bg-zinc-700 border-zinc-700 dark:bg-zinc-200 dark:border-zinc-200 text-white dark:text-zinc-900"
-                      : "border-zinc-400/70 dark:border-zinc-500 hover:border-zinc-700 dark:hover:border-zinc-300"
+          {(() => {
+            const bodyIsEmpty = blocks.slice(1).every((b) => b.text === "");
+            return blocks.map((block, index) => {
+              const isTitleLine = index === 0 && block.type === "text";
+              const placeholder =
+                block.type === "todo"
+                  ? "写一条待办…"
+                  : isTitleLine
+                  ? "写个标题…"
+                  : index === 1 && bodyIsEmpty
+                  ? "写下正文或想法…（输入 - 加空格可建待办）"
+                  : "";
+              return (
+                <div
+                  key={block.id}
+                  className={`flex items-start gap-2 group ${
+                    isTitleLine ? "mb-1.5" : ""
                   }`}
                 >
-                  {block.checked && <Check className="w-3 h-3 stroke-[2.8]" />}
-                </button>
-              )}
+                  {block.type === "todo" && (
+                    <button
+                      type="button"
+                      onClick={() => toggleTodo(block.id)}
+                      aria-label={block.checked ? "取消完成" : "标记完成"}
+                      className={`mt-[3px] w-4 h-4 rounded-[5px] border flex items-center justify-center shrink-0 transition-all ${
+                        block.checked
+                          ? "bg-zinc-700 border-zinc-700 dark:bg-zinc-200 dark:border-zinc-200 text-white dark:text-zinc-900"
+                          : "border-zinc-400/70 dark:border-zinc-500 hover:border-zinc-700 dark:hover:border-zinc-300"
+                      }`}
+                    >
+                      {block.checked && <Check className="w-3 h-3 stroke-[2.8]" />}
+                    </button>
+                  )}
 
-              <div
-                className="mano-autogrow text-[14px] leading-relaxed"
-                data-value={block.text}
-              >
-                <textarea
-                  ref={(el) => {
-                    textareaRefs.current[block.id] = el;
-                  }}
-                  rows={1}
-                  value={block.text}
-                  placeholder={
-                    index === 0 && blocks.length === 1
-                      ? "记点什么…（输入 - 加空格可建待办）"
-                      : block.type === "todo"
-                      ? "待办事项…"
-                      : ""
-                  }
-                  onFocus={() => {
-                    isEditingRef.current = true;
-                    setIsEditing(true);
-                    if (menuOpen) setMenuOpen(false);
-                  }}
-                  onBlur={() => {
-                    isEditingRef.current = false;
-                    setIsEditing(false);
-                  }}
-                  onChange={(e) => handleTextChange(block.id, e.target.value)}
-                  onPaste={(e) => handlePaste(e, index, block)}
-                  onKeyDown={(e) => handleKeyDown(e, index, block)}
-                  className={`bg-transparent outline-none placeholder:text-zinc-400/70 dark:placeholder:text-zinc-500/70 ${
-                    block.type === "todo" && block.checked
-                      ? "line-through text-zinc-400 dark:text-zinc-500"
-                      : "text-zinc-800 dark:text-zinc-100"
-                  }`}
-                />
-              </div>
-            </div>
-          ))}
+                  <div
+                    className={`mano-autogrow ${
+                      isTitleLine
+                        ? "text-[16.5px] font-semibold tracking-[-0.01em] leading-snug"
+                        : "text-[14px] leading-relaxed"
+                    }`}
+                    data-value={block.text}
+                  >
+                    <textarea
+                      ref={(el) => {
+                        textareaRefs.current[block.id] = el;
+                      }}
+                      rows={1}
+                      value={block.text}
+                      placeholder={placeholder}
+                      onFocus={() => {
+                        isEditingRef.current = true;
+                        setIsEditing(true);
+                        if (menuOpen) setMenuOpen(false);
+                      }}
+                      onBlur={() => {
+                        isEditingRef.current = false;
+                        setIsEditing(false);
+                      }}
+                      onChange={(e) => handleTextChange(block.id, e.target.value)}
+                      onPaste={(e) => handlePaste(e, index, block)}
+                      onKeyDown={(e) => handleKeyDown(e, index, block)}
+                      className={`bg-transparent outline-none placeholder:text-zinc-400/65 dark:placeholder:text-zinc-500/70 ${
+                        block.type === "todo" && block.checked
+                          ? "line-through text-zinc-400 dark:text-zinc-500"
+                          : isTitleLine
+                          ? "text-zinc-900 dark:text-zinc-50"
+                          : "text-zinc-800 dark:text-zinc-100"
+                      }`}
+                    />
+                  </div>
+                </div>
+              );
+            });
+          })()}
         </div>
 
         {/* 底部右下角悬停快捷插入待办按钮 */}
