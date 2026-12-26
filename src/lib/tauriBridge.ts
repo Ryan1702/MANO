@@ -212,6 +212,15 @@ export async function setDockPeek(
   }
 }
 
+export async function setNoteEditing(
+  noteId: string,
+  editing: boolean
+): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("set_note_editing", { noteId, editing });
+  }
+}
+
 export async function undockNote(noteId: string): Promise<void> {
   if (isTauriRuntime()) {
     await invoke("undock_note", { noteId });

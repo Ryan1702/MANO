@@ -21,6 +21,7 @@ import {
   openArchiveWindow,
   saveNoteContent,
   setDockPeek,
+  setNoteEditing,
   setNotePinned,
   undockNote,
 } from "../lib/tauriBridge";
@@ -43,6 +44,7 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const isEditingRef = useRef(false);
+  const [isEditing, setIsEditing] = useState(false);
   const collapseTimerRef = useRef<number | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const textareaRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
@@ -120,6 +122,11 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
       window.removeEventListener("keydown", handleKeyDown, true);
     };
   }, [confirmDelete, menuOpen]);
+
+  // 将编辑/菜单状态同步给 Rust 系统级光标监听，防止输入或操作菜单时误缩回
+  useEffect(() => {
+    setNoteEditing(noteId, isEditing || menuOpen).catch(console.error);
+  }, [noteId, isEditing, menuOpen]);
 
   // 自动调整 textarea 高度
   const resizeTextarea = (el: HTMLTextAreaElement | null) => {
@@ -315,11 +322,12 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
 
   const showToolbar = headerHovered || menuOpen;
 
-  // 贴边收起时的极细半透明边缘条
+  // 贴边收起时的极细半透明边缘条（同时支持悬停与点击作为兜底，主触发由 Rust 系统级光标监听保障）
   if (dockedEdge && isCollapsed) {
     return (
       <div
         onMouseEnter={handleMouseEnterWindow}
+        onClick={handleMouseEnterWindow}
         className={`w-full h-full flex items-center ${
           dockedEdge === "left" ? "justify-end pr-0.5" : "justify-start pl-0.5"
         }`}
@@ -509,10 +517,12 @@ export function StickyNoteView({ noteId }: StickyNoteViewProps) {
                 }
                 onFocus={() => {
                   isEditingRef.current = true;
+                  setIsEditing(true);
                   if (menuOpen) setMenuOpen(false);
                 }}
                 onBlur={() => {
                   isEditingRef.current = false;
+                  setIsEditing(false);
                 }}
                 onChange={(e) => {
                   handleTextChange(block.id, e.target.value);
